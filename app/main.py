@@ -1,4 +1,4 @@
-"""TREND RADAR KOREA - 한국 실시간 트렌드 통합 대시보드 TOP 30 (Python 3.8+)"""
+"""TREND RADAR KOREA - 한국 실시간 트렌드 통합 대시보드 (Python 3.8+)"""
 import asyncio
 import json
 import math
@@ -21,25 +21,19 @@ NAVER_ID = os.getenv("NAVER_CLIENT_ID")
 NAVER_SECRET = os.getenv("NAVER_CLIENT_SECRET")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
-NAVER_URL = "https://naverapihub.apigw.ntruss.com/search/v1/news"
-
 CACHE_TTL = 600          # 정상 데이터 캐시 10분
 FAIL_TTL = 60            # 실패 결과 캐시 1분
 REFRESH_COOLDOWN = 60    # 강제 새로고침 최소 간격
-TOP_N = 30               # 출력 순위 개수
-N_TREND = 8              # Google 급상승어 중 반드시 포함할 개수
+MAX_KEYWORDS = 12
 WEIGHTS = {"google": 0.3, "naver": 0.3, "youtube": 0.2, "news": 0.2}
-# 채널별 "이 정도면 만점" 최소 기준값 (작은 숫자가 100점으로 부풀려지는 것 방지)
-FLOORS = {"google": 2000, "naver": 300, "youtube": 1_000_000, "news": 50}
 NEWS_TOPICS = ["", "NATION", "BUSINESS", "TECHNOLOGY", "ENTERTAINMENT", "SPORTS", "WORLD"]
-KST = timezone(timedelta(hours=9))
 
 # 모든 수집이 실패했을 때만 쓰는 화면 확인용 샘플 (실제 데이터 아님)
 SAMPLE = {
-    "예시 키워드 A": {"google": 8200, "naver": 450, "youtube": None, "news": 60},
-    "예시 키워드 B": {"google": 4100, "naver": 300, "youtube": 520000, "news": 80},
-    "예시 키워드 C": {"google": 6000, "naver": None, "youtube": 150000, "news": 30},
-    "예시 키워드 D": {"google": 1500, "naver": 600, "youtube": 880000, "news": None},
+    "예시 키워드 A": {"google": 8200, "naver": 45, "youtube": None, "news": 12},
+    "예시 키워드 B": {"google": 4100, "naver": 30, "youtube": 520000, "news": 20},
+    "예시 키워드 C": {"google": 6000, "naver": None, "youtube": 150000, "news": 8},
+    "예시 키워드 D": {"google": 1500, "naver": 60, "youtube": 880000, "news": None},
 }
 
 _client = None
@@ -102,10 +96,6 @@ def matches(kw, text):
     return len(toks) > 1 and all(x in t for x in toks)
 
 
-def same_topic(a, b):
-    return matches(a, b) or matches(b, a)
-
-
 def parse_traffic(s):
     s = (s or "").replace(",", "").strip()
     m = re.search(r"(\d+(?:\.\d+)?)\s*([KkMm만천]?)", s)
@@ -115,40 +105,13 @@ def parse_traffic(s):
     return int(float(m.group(1)) * mult)
 
 
-def parse_date(s):
-    try:
-        d = parsedate_to_datetime(s)
-        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
-    except Exception:
-        return None
-
-
-def daily_count(dates, n_items, cap):
-    """최근 24시간 기사 수. cap건이 전부 24시간 안이면 잘린 것이므로 하루치로 환산"""
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(hours=24)
-    count = sum(1 for d in dates if d >= cutoff)
-    if n_items >= cap and dates and count == len(dates):
-        span_h = max((now - min(dates)).total_seconds() / 3600, 0.5)
-        count = int(count * 24 / span_h)
-    return count
-
-
 def parse_trends_xml(content):
     items = []
     for it in ET.fromstring(content).iter("item"):
         title = (it.findtext("title") or "").strip()
-        traffic, news = "", []
-        for el in it:
-            tag = el.tag.split("}")[-1]
-            if tag == "approx_traffic":
-                traffic = el.text or ""
-            elif tag == "news_item":
-                for sub in el:
-                    if sub.tag.split("}")[-1] == "news_item_title" and sub.text:
-                        news.append(sub.text.strip())
+        traffic = next((el.text for el in it if el.tag.endswith("approx_traffic")), "")
         if title:
-            items.append({"keyword": title, "traffic": parse_traffic(traffic), "news": news})
+            items.append({"keyword": title, "traffic": parse_traffic(traffic)})
     return items
 
 
@@ -169,42 +132,27 @@ async def fetch_google_trends():
 
 
 async def fetch_youtube():
-    """한국 인기 영상 최대 100개 (2페이지, 호출당 1 unit)"""
     if not YOUTUBE_KEY:
         return [], "YOUTUBE_API_KEY 없음"
     c = cache_get("youtube")
     if c is not None:
         return c, None
-    videos, token, err = [], None, None
     try:
-        for _ in range(2):
-            params = {"part": "snippet,statistics", "chart": "mostPopular",
-                      "regionCode": "KR", "maxResults": 50, "key": YOUTUBE_KEY}
-            if token:
-                params["pageToken"] = token
-            r = await client().get("https://www.googleapis.com/youtube/v3/videos", params=params)
-            r.raise_for_status()
-            j = r.json()
-            for v in j.get("items", []):
-                sn = v.get("snippet", {})
-                videos.append({
-                    "title": sn.get("title", ""),
-                    "tags": " ".join((sn.get("tags") or [])[:15]),
-                    "views": int(v.get("statistics", {}).get("viewCount", 0)),
-                })
-            token = j.get("nextPageToken")
-            if not token:
-                break
+        r = await client().get(
+            "https://www.googleapis.com/youtube/v3/videos",
+            params={"part": "snippet,statistics", "chart": "mostPopular",
+                    "regionCode": "KR", "maxResults": 50, "key": YOUTUBE_KEY})
+        r.raise_for_status()
+        items = [{"title": v["snippet"]["title"],
+                  "views": int(v.get("statistics", {}).get("viewCount", 0))}
+                 for v in r.json().get("items", [])]
+        return cache_set("youtube", items), None
     except Exception as e:
-        err = err_msg(e)
-    if not videos:
-        return [], err or "영상 0개"
-    return cache_set("youtube", videos), None
+        return [], err_msg(e)
 
 
-async def fetch_headlines():
-    """Gemini 입력용 Google 뉴스 헤드라인"""
-    c = cache_get("headlines")
+async def fetch_news():
+    c = cache_get("news")
     if c is not None:
         return c, None
 
@@ -224,54 +172,11 @@ async def fetch_headlines():
     headlines = list(dict.fromkeys(h for lst in results for h in lst if h))
     if not headlines:
         return [], "헤드라인 0개"
-    return cache_set("headlines", headlines), None
+    return cache_set("news", headlines), None
 
 
-async def extract_keywords(trends, videos, headlines):
-    if not GEMINI_KEY:
-        return [], "GEMINI_API_KEY 없음"
-    c = cache_get("gemini")
-    if c is not None:
-        return c, None
-    lines = (["[급상승] " + t["keyword"] for t in trends[:20]]
-             + ["[영상] " + v["title"] for v in videos[:60]]
-             + ["[뉴스] " + h for h in headlines[:200]])
-    if not lines:
-        return [], "입력 데이터 없음"
-    prompt = (
-        "다음은 지금 한국의 [급상승] 검색어, [영상] YouTube 인기 영상 제목, [뉴스] 헤드라인이다. "
-        f"지금 한국에서 가장 화제인 핵심 키워드 {TOP_N}개를 화제성이 높은 순서로 뽑아라.\n"
-        "- 인물명, 작품명, 기업명, 브랜드명, 사건명 같은 고유명사 위주, 1~3단어\n"
-        "- 원문에 실제로 등장하는 표기 그대로 (검색 매칭에 쓰임)\n"
-        "- [급상승]·[영상]·[뉴스] 중 두 곳 이상에 함께 나오는 키워드를 우선\n"
-        "- [영상]에서 화제인 키워드(예능, 드라마, 가수, 게임 등)도 최소 8개 포함\n"
-        "- 같은 대상을 다르게 쓴 표기는 하나만\n"
-        "- 정부, 경찰, 오늘, 영상, 공식 같은 일반어는 제외\n"
-        'JSON 문자열 배열만 출력: ["키워드1", "키워드2", ...]\n\n' + "\n".join(lines)
-    )
-    gen = {"responseMimeType": "application/json", "temperature": 0.3}
-    try:
-        r = await client().post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-            headers={"x-goog-api-key": GEMINI_KEY},
-            json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen},
-            timeout=40)
-        r.raise_for_status()
-        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        m = re.search(r"\[.*\]", text, re.S)
-        parsed = json.loads(m.group(0) if m else text)
-        if isinstance(parsed, dict):
-            parsed = next((v for v in parsed.values() if isinstance(v, list)), [])
-        kws = list(dict.fromkeys(str(k).strip() for k in parsed if str(k).strip()))
-        if not kws:
-            return [], "키워드 0개"
-        return cache_set("gemini", kws), None
-    except Exception as e:
-        return [], err_msg(e)
-
-
-async def fetch_naver_count(keyword, sem):
-    """네이버 뉴스(NAVER API HUB): 최근 24시간 기사 수. 반환 (값 또는 None, 에러 또는 None)"""
+async def fetch_naver_recent(keyword, sem):
+    """반환: (최근 24시간 기사 수 또는 None, 에러 또는 None)"""
     if not (NAVER_ID and NAVER_SECRET):
         return None, "NAVER 키 없음"
     key = "naver:" + keyword
@@ -281,68 +186,78 @@ async def fetch_naver_count(keyword, sem):
     async with sem:
         try:
             r = await client().get(
-                NAVER_URL,
-                params={"query": keyword, "display": 100, "sort": "date"},
-                headers={"X-NCP-APIGW-API-KEY-ID": NAVER_ID,
-                         "X-NCP-APIGW-API-KEY": NAVER_SECRET})
+    "https://naverapihub.apigw.ntruss.com/search/v1/news",
+    params={"query": keyword, "display": 100, "sort": "date"},
+    headers={
+        "X-NCP-APIGW-API-KEY-ID": NAVER_ID,
+        "X-NCP-APIGW-API-KEY": NAVER_SECRET,
+    })
             r.raise_for_status()
-            items = r.json().get("items", [])
-            dates = [d for d in (parse_date(it.get("pubDate")) for it in items) if d]
-            return cache_set(key, daily_count(dates, len(items), 100)), None
+            cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+            count = 0
+            for it in r.json().get("items", []):
+                try:
+                    if parsedate_to_datetime(it["pubDate"]) >= cutoff:
+                        count += 1
+                except Exception:
+                    pass
+            return cache_set(key, count), None
         except Exception as e:
             return None, err_msg(e)
 
 
-async def fetch_news_count(keyword, sem):
-    """Google 뉴스 RSS 검색: 최근 24시간 기사 수 (키 불필요)"""
-    key = "gnews:" + keyword
-    c = cache_get(key)
-    if c is not None:
-        return c, None
-    async with sem:
-        try:
-            r = await client().get(
-                "https://news.google.com/rss/search",
-                params={"q": '"%s" when:1d' % keyword, "hl": "ko", "gl": "KR", "ceid": "KR:ko"})
-            r.raise_for_status()
-            items = list(ET.fromstring(r.content).iter("item"))
-            dates = [d for d in (parse_date(i.findtext("pubDate")) for i in items) if d]
-            return cache_set(key, daily_count(dates, len(items), 100)), None
-        except Exception as e:
-            return None, err_msg(e)
+# ───────── 키워드 추출 (Gemini) ─────────
+def parse_keywords(text):
+    text = re.sub(r"^```(?:json)?|```$", "", text.strip()).strip()
+    parsed = json.loads(text)
+    if isinstance(parsed, dict):  # {"keywords": [...]} 형태 대응
+        parsed = next((v for v in parsed.values() if isinstance(v, list)), [])
+    kws = [k.strip() for k in parsed if isinstance(k, str) and k.strip()]
+    return list(dict.fromkeys(kws))[:MAX_KEYWORDS]
 
 
-# ───────── 키워드 결합 / 채널 값 ─────────
-def merge_keywords(gemini_kws, trends, n=TOP_N, n_trend=N_TREND):
-    """급상승어 상위 n_trend개 → Gemini 키워드 → 남은 급상승어 순서로 n개 채움"""
-    trend_kws = [t["keyword"] for t in trends]
-    out = []
-    for kw in trend_kws[:n_trend] + list(gemini_kws or []) + trend_kws[n_trend:]:
-        if len(out) >= n:
-            break
-        if len(norm(kw)) >= 2 and not any(same_topic(kw, o) for o in out):
-            out.append(kw)
-    return out
+async def extract_keywords(trends, videos, headlines):
+    if not GEMINI_KEY:
+        return None, "GEMINI_API_KEY 없음"
+    lines = ([t["keyword"] for t in trends[:20]]
+             + [v["title"] for v in videos[:50]] + headlines[:150])
+    if not lines:
+        return None, "입력 데이터 없음"
+    prompt = (
+        "다음은 오늘 한국의 검색 급상승어, YouTube 인기 영상 제목, 뉴스 헤드라인이다. "
+        "지금 한국에서 가장 화제인 핵심 이슈 키워드 %d개를 뽑아라.\n"
+        "- 인물명, 작품명, 기업명, 사건명 같은 고유명사 위주, 1~3단어\n"
+        "- 원문에 실제로 등장하는 표기 그대로 (검색 매칭에 쓰임)\n"
+        "- 정부, 경찰, 오늘 같은 일반어는 제외\n"
+        'JSON 문자열 배열만 출력: ["키워드1", "키워드2", ...]\n\n' % MAX_KEYWORDS
+    ) + "\n".join(lines)
+    gen = {"responseMimeType": "application/json", "temperature": 0.3}
 
-
-def google_traffic(kw, trends):
-    """급상승어와 직접 매칭되면 100%, 급상승어의 관련 기사 제목에만 나오면 50% 반영"""
-    total = 0
-    for t in trends:
-        if same_topic(kw, t["keyword"]):
-            total += t["traffic"]
-        elif any(matches(kw, n) for n in t.get("news", [])):
-            total += t["traffic"] // 2
-    return total or None
-
-
-def youtube_views(kw, videos):
-    total = sum(v["views"] for v in videos if matches(kw, v["title"] + " " + v["tags"]))
-    return total or None
+    try:
+        r = await client().post(
+            "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % GEMINI_MODEL,
+            headers={"x-goog-api-key": GEMINI_KEY},
+            json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen},
+            timeout=40)
+        r.raise_for_status()
+        data = r.json()
+        cands = data.get("candidates") or []
+        if not cands:
+            return None, "응답 차단/없음: " + str(data.get("promptFeedback", ""))[:100]
+        parts = cands[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        kws = parse_keywords(text)
+        return (kws, None) if kws else (None, "빈 결과")
+    except Exception as e:
+        return None, err_msg(e)
 
 
 # ───────── 점수 계산 ─────────
-def compute_ranking(data, top_n=TOP_N):
+# 채널별 "이 정도면 만점" 최소 기준값 (작은 숫자가 100점으로 부풀려지는 것 방지)
+FLOORS = {"google": 2000, "naver": 30, "youtube": 1_000_000, "news": 5}
+
+
+def compute_ranking(data):
     maxes = {}
     for ch in WEIGHTS:
         vals = [d[ch] for d in data.values() if d.get(ch)]
@@ -362,171 +277,173 @@ def compute_ranking(data, top_n=TOP_N):
                     "scores": scores,
                     "raw": {ch: d.get(ch) for ch in WEIGHTS}})
     out.sort(key=lambda x: x["index"], reverse=True)
-    out = out[:top_n]
     for i, r in enumerate(out, 1):
         r["rank"] = i
     return out
 
+async def build_live():
+    async with _build_lock:  # 동시 요청이 와도 수집은 한 번만
+        c = cache_get("ranking")
+        if c is not None:
+            return c
 
-def chip(label, state, detail):
-    return {"label": label, "state": state, "detail": detail}
+        (trends, g_err), (videos, y_err), (heads, n_err) = await asyncio.gather(
+            fetch_google_trends(), fetch_youtube(), fetch_news())
 
+        kws, k_err = await extract_keywords(trends, videos, heads)
+        method = "Gemini 추출"
+        if not kws:  # Gemini 실패 시 Google 급상승어로 대체
+            kws = [t["keyword"] for t in trends[:MAX_KEYWORDS]]
+            method = "Google 급상승어 (대체)"
 
-def per_keyword_chip(label, results, total):
-    errs = [e for _, e in results if e]
-    ok = total - len(errs)
-    hits = sum(1 for v, _ in results if v)
-    if ok == 0:
-        return chip(label, "error", errs[0] if errs else "데이터 없음")
-    if errs:
-        return chip(label, "warn", "%d/%d개 수집 · 일부 실패: %s" % (ok, total, errs[0]))
-    return chip(label, "ok", "%d/%d개 키워드에 기사 있음" % (hits, total))
-
-
-# ───────── 순위 생성 ─────────
-async def build_ranking():
-    (trends, e_g), (videos, e_y), (headlines, e_h) = await asyncio.gather(
-        fetch_google_trends(), fetch_youtube(), fetch_headlines())
-    gem_kws, e_gem = await extract_keywords(trends, videos, headlines)
-    keywords = merge_keywords(gem_kws, trends)
-
-    status = {
-        "google": chip("Google 트렌드", "error" if e_g else "ok", e_g or "%d개" % len(trends)),
-        "youtube": chip("YouTube", "error" if e_y else "ok", e_y or "%d개 영상" % len(videos)),
-        "gemini": chip("Gemini", "error" if e_gem else "ok",
-                       e_gem or "%d개 추출" % len(gem_kws)),
-    }
-    now = datetime.now(KST).strftime("%Y-%m-%d %H:%M KST")
-    base = {"updated": now, "top_n": TOP_N, "weights": WEIGHTS, "status": status,
-            "keyword_source": "Gemini 추출 + 급상승어" if gem_kws else "Google 급상승어 (대체)"}
-
-    if not keywords:
-        status["naver"] = chip("네이버 뉴스", "error", "키워드 없음")
-        status["news"] = chip("Google 뉴스", "error", e_h or "키워드 없음")
-        return dict(base, data_type="sample", keyword_source="샘플",
-                    ranking=compute_ranking(SAMPLE))
-
-    sem_naver, sem_news = asyncio.Semaphore(4), asyncio.Semaphore(5)
-    naver_res, news_res = await asyncio.gather(
-        asyncio.gather(*[fetch_naver_count(k, sem_naver) for k in keywords]),
-        asyncio.gather(*[fetch_news_count(k, sem_news) for k in keywords]))
-
-    status["naver"] = per_keyword_chip("네이버 뉴스", naver_res, len(keywords))
-    status["news"] = per_keyword_chip("Google 뉴스", news_res, len(keywords))
-
-    data = {}
-    for i, kw in enumerate(keywords):
-        data[kw] = {
-            "google": google_traffic(kw, trends),
-            "naver": naver_res[i][0],
-            "youtube": youtube_views(kw, videos),
-            "news": news_res[i][0],
+        status = {
+            "google": {"ok": not g_err, "msg": g_err or "%d개" % len(trends)},
+            "naver": {"ok": False, "msg": "대기"},
+            "youtube": {"ok": not y_err, "msg": y_err or "%d개" % len(videos)},
+            "news": {"ok": not n_err, "msg": n_err or "%d개" % len(heads)},
+            "gemini": {"ok": not k_err, "msg": k_err or "OK"},
         }
-    ranking = compute_ranking(data)
-    if not ranking:
-        return dict(base, data_type="sample", keyword_source="샘플",
-                    ranking=compute_ranking(SAMPLE))
-    return dict(base, data_type="live", ranking=ranking)
+        if not kws:
+            status["naver"]["msg"] = "키워드 없음"
+            return cache_set("ranking", {"data": None, "status": status}, FAIL_TTL)
+
+        sem = asyncio.Semaphore(5)
+        naver_res = await asyncio.gather(*(fetch_naver_recent(k, sem) for k in kws))
+        n_ok = sum(1 for _, e in naver_res if e is None)
+        n_errs = [e for _, e in naver_res if e]
+        status["naver"] = {
+            "ok": n_ok > 0,
+            "msg": "%d/%d 성공" % (n_ok, len(kws)) if n_ok else (n_errs[0] if n_errs else "실패")}
+
+        data = {}
+        for kw, (nv, _) in zip(kws, naver_res):
+            g = max((t["traffic"] for t in trends
+                     if matches(kw, t["keyword"]) or matches(t["keyword"], kw)), default=0)
+            y = sum(v["views"] for v in videos if matches(kw, v["title"]))
+            n = sum(1 for h in heads if matches(kw, h))
+            data[kw] = {"google": g or None, "naver": nv or None,
+                        "youtube": y or None, "news": n or None}
+
+        result = {"data": data, "status": status, "method": method,
+                  "updated_at": int(time.time())}
+        all_ok = all(s["ok"] for s in status.values())
+        return cache_set("ranking", result, CACHE_TTL if all_ok else FAIL_TTL * 3)
 
 
 # ───────── API ─────────
 @app.get("/api/ranking")
-async def api_ranking(refresh: bool = False):
+async def ranking(refresh: bool = False):
     global _last_refresh
-    if refresh and time.time() - _last_refresh >= REFRESH_COOLDOWN:
+    if refresh and time.time() - _last_refresh > REFRESH_COOLDOWN:
         _last_refresh = time.time()
         _cache.clear()
-    c = cache_get("ranking")
-    if c is not None:
-        return c
-    async with _build_lock:
-        c = cache_get("ranking")
-        if c is not None:
-            return c
-        result = await build_ranking()
-        ttl = CACHE_TTL if result["data_type"] == "live" else FAIL_TTL
-        return cache_set("ranking", result, ttl)
+    live = await build_live()
+    if live.get("data"):
+        items = compute_ranking(live["data"])
+        if items:
+            return {"data_type": "live", "method": live["method"],
+                    "updated_at": live["updated_at"], "status": live["status"], "items": items}
+    return {"data_type": "sample", "method": "샘플", "updated_at": int(time.time()),
+            "status": live["status"], "items": compute_ranking(SAMPLE)}
 
 
 @app.get("/api/health")
-def health():
-    now = time.time()
-    return {
-        "keys": {"YOUTUBE_API_KEY": bool(YOUTUBE_KEY), "GEMINI_API_KEY": bool(GEMINI_KEY),
-                 "NAVER_CLIENT_ID/SECRET": bool(NAVER_ID and NAVER_SECRET)},
-        "gemini_model": GEMINI_MODEL,
-        "cache_keys": [k for k, (exp, _) in _cache.items() if ":" not in k and exp > now],
-    }
+async def health():
+    return {"keys": {"YOUTUBE_API_KEY": bool(YOUTUBE_KEY), "GEMINI_API_KEY": bool(GEMINI_KEY),
+                     "NAVER_CLIENT_ID/SECRET": bool(NAVER_ID and NAVER_SECRET)},
+            "cache_keys": list(_cache.keys())}
 
 
 @app.get("/", response_class=HTMLResponse)
-def root():
+async def root():
     return DASHBOARD_HTML
 
 
-DASHBOARD_HTML = r"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TREND RADAR KOREA</title>
 <style>
-body{margin:0;background:#0b1020;color:#e6e9f2;font-family:-apple-system,"Apple SD Gothic Neo","Malgun Gothic",sans-serif}
-.wrap{max-width:1100px;margin:0 auto;padding:24px 16px}
-.head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-h1{font-size:22px;margin:0}
-.sub{color:#8b93a7;font-size:13px;margin-top:4px}
-button{margin-left:auto;background:#3b5bfd;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
-button:disabled{opacity:.5;cursor:default}
-.chips{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
-.chip{padding:5px 10px;border-radius:999px;font-size:12px;background:#1a2035;border:1px solid #2a3150}
-.chip.ok{border-color:#1f8a5b;color:#7ee2b0}
-.chip.warn{border-color:#b38a2a;color:#ffd27a}
-.chip.error{border-color:#b3424a;color:#ff9aa2}
-.notice{display:none;background:#3a2a10;border:1px solid #b38a2a;color:#ffd27a;padding:10px;border-radius:8px;font-size:13px;margin-bottom:12px}
-table{width:100%;border-collapse:collapse;font-size:14px}
-th,td{padding:9px 8px;border-bottom:1px solid #1e2540;text-align:left;vertical-align:middle}
-th{color:#8b93a7;font-weight:500;font-size:12px}
-.rank{width:34px;font-weight:700;color:#8b93a7}
-tr.top .rank{color:#ffd27a}
-.idx{width:170px}
-.num{font-size:12px;color:#b8c0d6;margin-bottom:3px}
-.meter{height:8px;background:#1a2035;border-radius:4px;overflow:hidden}
-.meter i{display:block;height:100%;background:linear-gradient(90deg,#3b5bfd,#8f5bff)}
-.ch{display:inline-block;margin:2px 4px 2px 0;padding:2px 7px;border-radius:6px;font-size:11px;background:#141a2e;color:#4d5570}
-.ch.on{color:#e6e9f2}
-.ch.google.on{background:#1d3a6b}.ch.naver.on{background:#14532d}
-.ch.youtube.on{background:#6b1d1d}.ch.news.on{background:#4a3a12}
-@media(max-width:700px){.idx{width:80px}.raw{display:none}}
-</style></head><body><div class="wrap">
-<div class="head"><h1>📡 TREND RADAR KOREA · TOP 30</h1>
-<button id="btn" onclick="load(true)">새로고침</button></div>
-<div class="sub" id="meta">불러오는 중…</div>
+*{box-sizing:border-box}
+body{margin:0;background:#0b1020;color:#e7ecf7;font-family:-apple-system,"Noto Sans KR",sans-serif}
+.wrap{max-width:900px;margin:auto;padding:0 20px}
+header{padding:28px 0 8px;display:flex;align-items:flex-end;justify-content:space-between;gap:12px}
+h1{margin:0;font-size:26px;letter-spacing:2px}
+.sub{color:#7f8aa8;font-size:13px;margin-top:4px}
+button{background:#5eead4;color:#0b1020;border:0;border-radius:8px;padding:8px 14px;font-weight:700;cursor:pointer}
+button:disabled{opacity:.5}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}
+.stat{background:#141b33;border:1px solid #232c4d;border-radius:12px;padding:14px}
+.stat b{display:block;font-size:20px;color:#5eead4}
+.stat span{font-size:12px;color:#7f8aa8}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px}
+.chip{font-size:11px;padding:4px 8px;border-radius:999px;background:#141b33;border:1px solid #232c4d}
+.chip.ok{color:#4ade80}.chip.bad{color:#f87171}
+.card{background:#141b33;border:1px solid #232c4d;border-radius:12px;padding:16px;margin-bottom:12px}
+.top{display:flex;align-items:center;gap:12px}
+.rank{width:32px;height:32px;border-radius:50%;background:#5eead4;color:#0b1020;font-weight:700;display:flex;align-items:center;justify-content:center}
+.kw{flex:1;font-size:17px;font-weight:600}
+.idx{font-size:22px;font-weight:700;color:#5eead4}
+.row{display:flex;align-items:center;gap:8px;font-size:12px;color:#9aa6c4;margin:5px 0}
+.row .n{width:84px}
+.track{flex:1;height:8px;background:#0b1020;border-radius:4px;overflow:hidden}
+.fill{height:100%;border-radius:4px;transition:width .6s}
+.val{width:110px;text-align:right}
+.miss{color:#55607f}
+.badge{display:inline-block;padding:2px 8px;border-radius:6px;font-size:12px;margin-left:6px}
+.live{background:#064e3b;color:#4ade80}.sample{background:#4c1d1d;color:#fca5a5}
+.note{color:#7f8aa8;font-size:12px;margin:8px 0 40px;line-height:1.6}
+@media(max-width:600px){.stats{grid-template-columns:repeat(2,1fr)}}
+</style></head><body>
+<div class="wrap">
+<header><div><h1>TREND RADAR KOREA</h1>
+<div class="sub">한국 통합 트렌드 대시보드 <span id="badge"></span></div></div>
+<button id="btn" onclick="load(true)">새로고침</button></header>
+<div class="stats">
+<div class="stat"><b id="ch">-</b><span>활성 채널</span></div>
+<div class="stat"><b id="cnt">-</b><span>분석 키워드</span></div>
+<div class="stat"><b id="method" style="font-size:14px">-</b><span>키워드 추출</span></div>
+<div class="stat"><b id="upd" style="font-size:14px">-</b><span>갱신 시각</span></div>
+</div>
 <div class="chips" id="chips"></div>
-<div class="notice" id="notice"></div>
-<table><thead><tr><th>#</th><th>키워드</th><th class="idx">트렌드 지수</th><th>채널별 점수 · 원본값</th></tr></thead>
-<tbody id="rows"></tbody></table>
+<div id="list">불러오는 중...</div>
+<div class="note">트렌드 지수 = 채널별 로그 정규화 점수(0~100)의 가중 평균 × 채널 커버리지 보정.<br>
+가중치: Google 트렌드 30% · 네이버 뉴스(24시간 기사 수) 30% · YouTube 인기 영상 조회수 20% · Google 뉴스 헤드라인 수 20%.
+데이터가 없는 채널은 계산에서 빠집니다. 10분마다 갱신되며, 새로고침은 1분에 한 번만 실제로 다시 수집합니다.</div>
 </div>
 <script>
-const LABEL={google:"Google",naver:"네이버",youtube:"YouTube",news:"뉴스"};
+const NAMES={google:"Google 트렌드",naver:"네이버 뉴스",youtube:"YouTube",news:"Google 뉴스"};
+const UNITS={google:"+ 검색",naver:"건/24h",youtube:"회",news:"건"};
+const COLORS={google:"#60a5fa",naver:"#4ade80",youtube:"#f87171",news:"#fbbf24"};
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<​":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-function fmt(n){if(n==null)return"-";if(n>=1e8)return(n/1e8).toFixed(1)+"억";if(n>=1e4)return(n/1e4).toFixed(1)+"만";return n.toLocaleString("ko-KR")}
-function raw(ch,v){if(v==null)return"-";if(ch==="google")return fmt(v)+"+ 검색";if(ch==="youtube")return fmt(v)+"회";return fmt(v)+"건/24h"}
-async function load(refresh){
-  const btn=document.getElementById("btn");btn.disabled=true;
+const fmt=n=>Number(n).toLocaleString("ko-KR");
+const $=id=>document.getElementById(id);
+
+async function load(refresh=false){
+  $("btn").disabled=true; $("list").textContent="불러오는 중...";
   try{
-    const r=await fetch("/api/ranking"+(refresh?"?refresh=1":""));
+    const r=await fetch("/api/ranking"+(refresh?"?refresh=true":""));
+    if(!r.ok) throw new Error("HTTP "+r.status);
     const d=await r.json();
-    document.getElementById("meta").textContent=`업데이트 ${d.updated} · 키워드: ${d.keyword_source} · ${d.ranking.length}개`;
-    document.getElementById("chips").innerHTML=Object.values(d.status).map(s=>
-      `<span class="chip ${s.state}" title="${esc(s.detail)}">${esc(s.label)} ${s.state==="ok"?"OK":s.state==="warn"?"일부":"오류"} · ${esc(s.detail).slice(0,60)}</span>`).join("");
-    const nt=document.getElementById("notice");
-    if(d.data_type==="sample"){nt.style.display="block";nt.textContent="⚠ 실제 데이터 수집에 실패해 화면 확인용 샘플을 표시 중입니다. 실제 순위가 아닙니다.";}
-    else nt.style.display="none";
-    document.getElementById("rows").innerHTML=d.ranking.map(x=>{
-      const chs=Object.keys(LABEL).map(ch=>{const s=x.scores[ch];
-        return `<span class="ch ${ch} ${s!=null?"on":""}">${LABEL[ch]} ${s!=null?s:"-"}<span class="raw"> · ${esc(raw(ch,x.raw[ch]))}</span></span>`}).join("");
-      return `<tr class="${x.rank<=3?"top":""}"><td class="rank">${x.rank}</td><td><b>${esc(x.keyword)}</b></td>
-        <td class="idx"><div class="num">${x.index}</div><div class="meter"><i style="width:${Math.min(x.index,100)}%"></i></div></td><td>${chs}</td></tr>`}).join("");
-  }catch(e){document.getElementById("meta").textContent="불러오기 실패: "+e}
-  finally{btn.disabled=false}
+    const live=d.data_type==="live";
+    $("badge").innerHTML='<span class="badge '+(live?"live":"sample")+'">'+(live?"LIVE":"SAMPLE")+'</span>';
+    $("cnt").textContent=d.items.length;
+    $("method").textContent=d.method;
+    $("upd").textContent=new Date(d.updated_at*1000).toLocaleTimeString("ko-KR");
+    $("ch").textContent=Object.keys(NAMES).filter(k=>d.status[k]&&d.status[k].ok).length+" / 4";
+    $("chips").innerHTML=Object.entries(d.status).map(([k,s])=>
+      '<span class="chip '+(s.ok?"ok":"bad")+'">'+esc(NAMES[k]||"Gemini")+': '+esc(s.msg)+'</span>').join("");
+    if(!d.items.length){$("list").textContent="표시할 키워드가 없습니다.";return;}
+    $("list").innerHTML=d.items.map(it=>{
+      const rows=Object.keys(NAMES).map(ch=>{
+        const v=it.scores[ch];
+        if(v===undefined) return '<div class="row miss"><span class="n">'+NAMES[ch]+'</span><span>데이터 없음</span></div>';
+        return '<div class="row"><span class="n">'+NAMES[ch]+'</span><div class="track"><div class="fill" style="width:'+v+'%;background:'+COLORS[ch]+'"></div></div><span class="val">'+fmt(it.raw[ch])+' '+UNITS[ch]+'</span></div>';
+      }).join("");
+      return '<div class="card"><div class="top"><div class="rank">'+it.rank+'</div><div class="kw">'+esc(it.keyword)+'</div><div class="idx">'+it.index+'</div></div>'+rows+'</div>';
+    }).join("");
+  }catch(e){ $("list").textContent="데이터를 불러오지 못했습니다. ("+e.message+")"; }
+  finally{ $("btn").disabled=false; }
 }
-load(false);setInterval(()=>load(false),600000);
+load();
 </script></body></html>"""
